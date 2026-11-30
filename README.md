@@ -138,6 +138,16 @@ the clock on every poll, so a long-running pod never goes blind. Each poll logs
 `fetch_returned_no_events` WARNING. When `TM_START_ISO` / `TM_END_ISO` are set
 they are sent as given on every poll.
 
+**Junk filter.** Before anything is produced or written, each poll drops add-on
+listings (a name containing `dinner reservation`, `parking` or `VIP package/upgrade`)
+and repeat listings of one show (same venue, same start time and the same first ten
+letters of the title, typically a venue's own ticketing listing next to Ticketmaster's;
+the lowest id is kept). Cancelled and postponed events are **not** dropped: the status
+on a later row is how downstream sees a cancellation. Test events, listings without a
+start time and listings without coordinates are not filtered here; the API does not
+return them. `lv_db_api/events.py` keeps its own copies of these rules for rows already
+in the table.
+
 **Upstream failures.** A request that hits a 429, a 5xx, a timeout or a
 connection error is retried, up to 3 attempts per page, sleeping about 2 s then
 4 s (exponential, with jitter). Other 4xx answers (a bad key, a bad query) and
@@ -209,6 +219,7 @@ All names carry the `ticketmaster2kafka_` prefix. What to alert on is in bold.
 | `fetch_seconds` | Histogram of the paging run |
 | `fetch_errors_total{reason}` | **Failed upstream attempts**; reason is `timeout`, `connection`, `http_429`, `http_4xx`, `http_5xx` or `invalid_response` |
 | `last_fetch_success_timestamp_seconds` | **Unix time of the last fully fetched poll** (alert on `time() - this`) |
+| `events_filtered_total{reason}` | Fetched events dropped as junk before Kafka and the database: `addon` (dinner reservation, parking or VIP-upgrade listing) or `duplicate` (the same show listed twice: same venue, start and first ten letters of the title) |
 | `events_emitted_total` | Events enqueued to Kafka |
 | `events_delivered_total` | Messages the broker acknowledged |
 | `kafka_delivery_errors_total{reason}` | **Messages Kafka refused or never acknowledged**; reason is the librdkafka error name (`UNKNOWN_TOPIC_OR_PART`, `TOPIC_AUTHORIZATION_FAILED`, `_MSG_TIMED_OUT`, ...), `enqueue_error` (never left this process) or `poll_error` / `flush_error` (the producer is in a fatal state) |
@@ -247,6 +258,7 @@ step with the code):
 | `producer_created` | INFO | The feed object is built |
 | `fetch_window` | INFO | `start`, `end`, `fixed`: the query window of this poll |
 | `fetch_complete` | INFO | `events`, `pages`, plus the window: every page was fetched |
+| `junk_filtered` | INFO | `fetched`, `kept`, `dropped`: add-on and duplicate listings removed from this poll |
 | `fetch_returned_no_events` | WARNING | The window: a successful poll that returned nothing |
 | `upstream_fetch_failed` | ERROR | `upstream`, `path`, `status_code`, `error_class`, `reason`, `attempt`, `max_attempts`, `page`, `retry_in_s`: one failed request attempt (never the URL's query string) |
 | `fetch_cycle_abandoned` | WARNING | `reason`, `page`, `events_so_far`: the poll is given up, nothing is written |

@@ -570,10 +570,11 @@ def test_a_malformed_first_event_cannot_cost_the_cycle(monkeypatch, tel, kafka, 
     """The debug log used to flatten events[0] eagerly inside the fetch's try: a first
     event without an id raised KeyError there and skipped Kafka AND the database."""
     caplog.set_level(logging.DEBUG)                     # debug logging ON, the failing case
-    first = make_event("x")
+    first = make_event("x", name="No Id Show")
     del first["id"]
     monkeypatch.setattr(t.requests, "get", FakeRequests(
-        [FakeResponse(200, page_doc([first, make_event("good1"), make_event("good2")]))]))
+        [FakeResponse(200, page_doc([first, make_event("good1", name="First Good Show"),
+                                     make_event("good2", name="Second Good Show")]))]))
     monkeypatch.setattr(t.TicketmasterEventsProducer, "wait",
                         lambda self: monkeypatch.setattr(t, "_shutdown", True))
 

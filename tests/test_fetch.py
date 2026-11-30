@@ -9,6 +9,7 @@ failed attempt counted and logged; _shutdown honoured between attempts and pages
 
 from __future__ import annotations
 
+import json
 import logging
 
 import pytest
@@ -236,3 +237,93 @@ def test_real_http_failure_modes_are_classified(monkeypatch, fake_server, kafka,
                                       query_params=dict(t.DEFAULT_QUERY_PARAMS))
     assert tm._fetch_events() is None
     assert tel.value("fetch_errors_total", reason=reason) >= 1
+
+
+# ----- junk filter ---------------------------------------------------------------
+
+
+def _fetch_filtered(monkeypatch, tm, events):
+    monkeypatch.setattr(t.requests, "get", FakeRequests([FakeResponse(200, page_doc(events))]))
+    return tm._drop_junk(tm._fetch_events())
+
+
+def test_addon_listings_are_dropped(monkeypatch, tm, tel):
+    events = [
+        make_event("show", name="Pentatonix: Christmas in the City Tour"),
+        make_event("dinner", name="Pentatonix BetMGM Dinner Reservation", start="2026-12-09T01:00:00Z"),
+        make_event("park", name="Titans Game Day PARKING", start="2026-12-10T01:00:00Z"),
+        make_event("vip", name="Band VIP Upgrade", start="2026-12-11T01:00:00Z"),
+        make_event("vip2", name="Band VIP package", start="2026-12-12T01:00:00Z"),
+    ]
+    kept = _fetch_filtered(monkeypatch, tm, events)
+    assert [e["id"] for e in kept] == ["show"]
+    assert tel.value("events_filtered_total", reason="addon") == 4
+    assert tel.value("events_fetched_total") == 5          # fetched counts what the API returned
+
+
+def test_parking_is_matched_as_a_whole_word_only(monkeypatch, tm):
+    # "parking" must be a whole word: Sparkling / Parkinson are real shows
+    events = [make_event("a", name="Sparkling Wine Festival"),
+              make_event("b", name="Parkinson Foundation Gala", start="2026-12-02T01:00:00Z")]
+    assert [e["id"] for e in _fetch_filtered(monkeypatch, tm, events)] == ["a", "b"]
+
+
+def test_the_same_show_listed_twice_keeps_one_and_the_lowest_id_wins(monkeypatch, tm, tel):
+    events = [make_event("Z7r9jZ1AAvsvZ", name="Smith & Myers"),
+              make_event("G5viZ_3z70VLg", name="Smith & Myers")]
+    kept = _fetch_filtered(monkeypatch, tm, events)
+    assert [e["id"] for e in kept] == ["G5viZ_3z70VLg"]
+    assert tel.value("events_filtered_total", reason="duplicate") == 1
+
+
+def test_a_shortened_title_is_the_same_show(monkeypatch, tm):
+    events = [make_event("a", name="John Oliver Live"), make_event("b", name="John Oliver")]
+    assert len(_fetch_filtered(monkeypatch, tm, events)) == 1
+
+
+def test_different_start_or_venue_or_title_is_not_a_duplicate(monkeypatch, tm):
+    other_venue = make_event("c", name="Smith & Myers")
+    other_venue["_embedded"]["venues"][0]["name"] = "Ryman Auditorium"
+    events = [make_event("a", name="Smith & Myers"),
+              make_event("b", name="Smith & Myers", start="2026-11-02T01:00:00Z"),
+              other_venue,
+              make_event("d", name="A Different Band")]
+    assert len(_fetch_filtered(monkeypatch, tm, events)) == 4
+
+
+def test_events_without_a_start_or_venue_are_never_duplicates(monkeypatch, tm):
+    no_start_a, no_start_b = make_event("a", name="TBA Show"), make_event("b", name="TBA Show")
+    for e in (no_start_a, no_start_b):
+        del e["dates"]["start"]["dateTime"]
+    no_venue_a, no_venue_b = make_event("c", name="Venue Show"), make_event("d", name="Venue Show")
+    for e in (no_venue_a, no_venue_b):
+        e["_embedded"]["venues"] = []
+    assert len(_fetch_filtered(monkeypatch, tm, [no_start_a, no_start_b, no_venue_a, no_venue_b])) == 4
+
+
+def test_cancelled_and_postponed_events_pass_through(monkeypatch, tm):
+    cancelled = make_event("a", name="Show A")
+    cancelled["dates"]["status"]["code"] = "cancelled"
+    postponed = make_event("b", name="Show B", start="2026-12-02T01:00:00Z")
+    postponed["dates"]["status"]["code"] = "postponed"
+    assert [e["id"] for e in _fetch_filtered(monkeypatch, tm, [cancelled, postponed])] == ["a", "b"]
+
+
+def test_the_kept_events_keep_the_api_order(monkeypatch, tm):
+    events = [make_event("z", name="Zed Show"), make_event("a", name="Alpha Show", start="2026-12-02T01:00:00Z")]
+    assert [e["id"] for e in _fetch_filtered(monkeypatch, tm, events)] == ["z", "a"]
+
+
+def test_junk_never_reaches_kafka_or_the_database(monkeypatch, tel, kafka, db):
+    events = [make_event("show", name="The Show"),
+              make_event("dinner", name="The Show BetMGM Dinner Reservation"),
+              make_event("copy", name="The Show")]
+    monkeypatch.setattr(t.requests, "get", FakeRequests([FakeResponse(200, page_doc(events))]))
+    monkeypatch.setattr(t.TicketmasterEventsProducer, "wait",
+                        lambda self: monkeypatch.setattr(t, "_shutdown", True))
+    t.update_ticketmaster_events("https://app.ticketmaster.com", 60, kafka, db, tel,
+                                 dict(t.DEFAULT_QUERY_PARAMS))
+    assert [json.loads(m["value"])["event"]["id"] for m in kafka.produced] == ["copy"]
+    assert [r["id"] for r in db.stored] == ["copy"]
+    assert tel.value("events_filtered_total", reason="addon") == 1
+    assert tel.value("events_filtered_total", reason="duplicate") == 1

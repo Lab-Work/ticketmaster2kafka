@@ -20,6 +20,9 @@ Failure visibility (what to alert on; all names are prefixed `ticketmaster2kafka
                                           or `poll_error` / `flush_error` when the producer
                                           is in a fatal state)
     events_delivered_total                messages the broker acknowledged
+    events_filtered_total{reason}         events dropped before Kafka and the database as junk:
+                                          addon (a dinner reservation, parking or VIP-upgrade
+                                          listing) or duplicate (the same show listed twice)
     events_emitted_total                  messages ENQUEUED (not necessarily delivered)
     events_invalid_total{reason}          events skipped for the database (missing_id,
                                           missing_name, malformed), or rows the database
@@ -47,6 +50,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 from urllib.parse import urlsplit
@@ -99,6 +103,12 @@ DB_TABLE = os.getenv("DB_TABLE", "geo_feeds.ticketmaster_events")
 KAFKA_FLUSH_TIMEOUT_S = float(os.getenv("KAFKA_FLUSH_TIMEOUT_S", "10"))
 # A failing topic fails every message; log it at most once per reason per this many seconds.
 KAFKA_ERROR_LOG_INTERVAL_S = 60.0
+
+# Ticketmaster lists add-ons next to the show they belong to ("<Artist> BetMGM Dinner
+# Reservation" at Bridgestone Arena, parking, VIP packages). They are not events: they have no
+# crowd of their own and shadow the real listing, so they are dropped before Kafka and the
+# database. lv_db_api/events.py (NOT_AN_EVENT) applies the same pattern; keep the two in step.
+ADDON_NAME = re.compile(r"dinner reservation|\bparking\b|vip (package|upgrade)", re.I)
 
 nashville_tz = ZoneInfo('US/Central')
 
@@ -224,6 +234,12 @@ class TicketmasterEventsProducer:
         self._kafka_log_state: Dict[str, list] = {}
         self._kafka_log_lock = threading.Lock()
 
+        self._filtered_total = tel.counter(
+            "events_filtered_total",
+            "Fetched events dropped as junk before Kafka and the database, by reason "
+            "(addon, duplicate).",
+            labelnames=("reason",),
+        )
         self._fetched_total = tel.counter(
             "events_fetched_total",
             "Events fetched from the Ticketmaster Discovery API.",
@@ -430,6 +446,51 @@ class TicketmasterEventsProducer:
             # out loud: this is what a window gone stale (or a wrong geo filter) looks like.
             self._log.warning("fetch_returned_no_events", extra=window)
         return collected
+
+    # ---- Junk filter ----
+    @staticmethod
+    def _norm(text: str | None) -> str:
+        """Lower-case letters and digits only, accents folded: a title compared loosely."""
+        folded = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
+        return re.sub(r"[^a-z0-9]", "", folded.lower())
+
+    def _drop_junk(self, events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Remove add-on listings and repeat listings of one show from a fetched cycle.
+
+        1. ADD-ON: the name matches ADDON_NAME (dinner reservation, parking, VIP package).
+        2. DUPLICATE: same venue, same start time and the same first ten letters/digits of
+           the title as an event already kept. Typically a venue's own ticketing listing
+           (axs, ticketweb) next to Ticketmaster's listing of the same show. Events with no
+           start time or no venue name are never treated as duplicates. Events are visited in
+           id order, so the same listing wins on every poll.
+
+        Everything else, cancelled and postponed events included, passes untouched: a
+        cancellation is only visible downstream as the status of a later row.
+        The remaining events keep the order the API gave them.
+        """
+        dropped_ids = set()
+        seen = set()
+        for e in sorted(events, key=lambda ev: str(ev.get("id") or "")):
+            if ADDON_NAME.search(e.get("name") or ""):
+                self._filtered_total.labels(reason="addon").inc()
+                dropped_ids.add(id(e))
+                continue
+            venues = (e.get("_embedded") or {}).get("venues") or []
+            venue = self._norm((venues[0] if venues else {}).get("name"))
+            start = ((e.get("dates") or {}).get("start") or {}).get("dateTime")
+            if not venue or not start:
+                continue
+            show = (venue, start, self._norm(e.get("name"))[:10])
+            if show in seen:
+                self._filtered_total.labels(reason="duplicate").inc()
+                dropped_ids.add(id(e))
+                continue
+            seen.add(show)
+        kept = [e for e in events if id(e) not in dropped_ids]
+        if dropped_ids:
+            self._log.info("junk_filtered", extra={
+                "fetched": len(events), "kept": len(kept), "dropped": len(dropped_ids)})
+        return kept
 
     # ---- Mapping (flatten to ticketmaster_events row) ----
     @staticmethod
@@ -820,6 +881,9 @@ def update_ticketmaster_events(base_url, poll_interval_minutes, kafka, db, tel,
         if events is None:
             tm.wait()
             continue
+
+        # Junk (add-on listings, repeat listings of one show) never goes to Kafka or the DB.
+        events = tm._drop_junk(events)
 
         # Debug-only peek at the first event. Fenced off so that a malformed event
         # can never cost the cycle (this used to run inside the fetch's try).
