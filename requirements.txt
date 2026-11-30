@@ -1,4 +1,4 @@
-# LV connectors — installed from the three private Lab-Work clones that sit next to
+# LV connectors — installed from the four private Lab-Work clones that sit next to
 # the Dockerfile (Drone's clone-private-repo step creates them; a local image build
 # needs the same checkouts). Not version-pinned: an image gets whatever each
 # connector's default branch held when it was cloned. During local development,
@@ -7,10 +7,12 @@
 #   pip install -e ../lv_telemetry_connector
 #   pip install -e ../lv_kafka_connector
 #   pip install -e ../lv_db_connector
+#   pip install -e ../lv_cache_connector     # >= 1.1.0: persistent=False builds without a network call
 
 ./lv_telemetry_connector
 ./lv_kafka_connector
 ./lv_db_connector
+./lv_cache_connector
 
 # Third-party. confluent-kafka and psycopg come transitively via the
 # connectors; don't list them here.

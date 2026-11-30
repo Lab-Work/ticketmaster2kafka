@@ -11,11 +11,13 @@ ENV PATH="/opt/venv/bin:$PATH"
 # RUN pip install --no-cache-dir \
 #     git+github.com/Lab-Work/lv_telemetry_connector \   
 #     git+github.com/Lab-Work/lv_kafka_connector \
-#     git+github.com/Lab-Work/lv_db_connector
+#     git+github.com/Lab-Work/lv_db_connector \
+#     git+github.com/Lab-Work/lv_cache_connector
 
 COPY ./lv_telemetry_connector ./lv_telemetry_connector
 COPY ./lv_kafka_connector ./lv_kafka_connector
 COPY ./lv_db_connector ./lv_db_connector
+COPY ./lv_cache_connector ./lv_cache_connector
 COPY requirements.txt .
 RUN ls -la
 RUN pip install --no-cache-dir -r requirements.txt

@@ -23,6 +23,8 @@ Failure visibility (what to alert on; all names are prefixed `ticketmaster2kafka
     events_filtered_total{reason}         events dropped before Kafka and the database as junk:
                                           addon (a dinner reservation, parking or VIP-upgrade
                                           listing) or duplicate (the same show listed twice)
+    cache_ops_total{op,outcome}           Valkey calls of the event cache (op = hash_set, hash_get_all,
+                                          hash_delete; outcome = ok, failed, skipped)
     events_emitted_total                  messages ENQUEUED (not necessarily delivered)
     events_invalid_total{reason}          events skipped for the database (missing_id,
                                           missing_name, malformed), or rows the database
@@ -59,6 +61,7 @@ from zoneinfo import ZoneInfo
 import requests
 from dotenv import load_dotenv
 
+from lv_cache_connector import CacheConnector, CacheEnvCredentials, LvCacheConnectionError
 from lv_db_connector import Connector, DbEnvCredentials
 from lv_kafka_connector import KafkaEnvCredentials, KafkaProducer
 from lv_telemetry_connector import configure_telemetry, get_logger
@@ -98,6 +101,22 @@ DEFAULT_QUERY_PARAMS: Dict[str, Any] = {"geoPoint": "dn6m9qgn", "radius": 1, "un
 # Outputs
 KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "nashville.ticketmaster.events")
 DB_TABLE = os.getenv("DB_TABLE", "geo_feeds.ticketmaster_events")
+
+# Valkey cache (optional, best-effort): the latest listing of every current and upcoming event,
+# read by the Live Viewer through lv_cache_api (GET /v1/events/snapshot/event?provider=ticketmaster).
+# On when CACHE_HOST is set. Key grammar is the fleet's {domain}:snapshot[:@{subdomain}]:{type}; the
+# "@ticketmaster" subdomain is there because Ticketmaster ids come from a foreign feed.
+EVENT_CACHE_KEY = "events:snapshot:@ticketmaster:event"   # hash: field = Ticketmaster event id, value = the flattened listing
+# Whole-key TTL, re-armed by every write. Polls are hourly, so six hours means a feed that has been
+# down that long takes its cache with it rather than serving listings nobody is refreshing.
+EVENT_CACHE_TTL_S = 6 * 3600.0
+# An event that has started is no longer returned by Ticketmaster (the query asks for events starting
+# from now on), but it stays in the cache this many hours past its start: the "very recent history"
+# the API serves. The full history is in the database.
+CACHE_KEEP_PAST_H = float(os.getenv("CACHE_KEEP_PAST_H", "24"))
+# Paging stops at this many events (see _fetch_events). A poll that reached it may be missing events,
+# so it must not be read as "Ticketmaster dropped the rest".
+MAX_EVENTS_PER_POLL = 1000
 
 # Seconds to wait, at the end of each batch, for the broker to acknowledge it.
 KAFKA_FLUSH_TIMEOUT_S = float(os.getenv("KAFKA_FLUSH_TIMEOUT_S", "10"))
@@ -180,11 +199,13 @@ def _db_refused_the_data(exc: Exception) -> bool:
 class TicketmasterEventsProducer:
     def __init__(self, base_url: str, poll_interval_minutes: int, *,
                  kafka: KafkaProducer, db: TicketmasterDb, tel,
-                 query_params: Dict[str, Any] | None = None):
+                 query_params: Dict[str, Any] | None = None,
+                 cache: CacheConnector | None = None):
         self.base_url = base_url.rstrip('/')
         self.poll_interval_seconds = poll_interval_minutes * 60
         self.kafka = kafka
         self.db = db
+        self.cache = cache          # None when CACHE_HOST is blank
         self._log = tel.get_logger(self.__class__.__name__)
         self.topic_name = KAFKA_TOPIC
         self.partition_key = "0"
@@ -239,6 +260,12 @@ class TicketmasterEventsProducer:
             "Fetched events dropped as junk before Kafka and the database, by reason "
             "(addon, duplicate).",
             labelnames=("reason",),
+        )
+        self._cache_ops_total = tel.counter(
+            "cache_ops_total",
+            "Valkey calls of the event cache, by op (hash_set, hash_get_all, hash_delete) and "
+            "outcome (ok, failed, skipped: an earlier call of the cycle could not connect).",
+            labelnames=("op", "outcome"),
         )
         self._fetched_total = tel.counter(
             "events_fetched_total",
@@ -572,6 +599,97 @@ class TicketmasterEventsProducer:
             "price_max": pmax,
         }
 
+    # ---- Valkey cache ----
+    def write_event_cache(self, events: List[dict], fetched: int) -> None:
+        """Make the cache hash hold the latest listing of every event of this poll, and prune it.
+
+        `events` is the poll AFTER the junk filter; `fetched` is how many the API returned
+        (the filter's drops are not "events Ticketmaster dropped"). One record per event, field =
+        Ticketmaster id, value = the flattened listing (the columns of the database row, with the
+        dates as the API gave them) plus `fetched_at`, the poll's time. The hash is then pruned:
+
+          * an event of an earlier poll that is not in this one is DELETED if it has not started
+            (Ticketmaster dropped it, or the junk filter now catches it) or started more than
+            CACHE_KEEP_PAST_H hours ago;
+          * one that started within CACHE_KEEP_PAST_H hours is KEPT: Ticketmaster only lists events
+            from now on, so this is how an event that is under way (or just ended) stays readable.
+
+        With `fetched` at MAX_EVENTS_PER_POLL the poll may have been cut short, so nothing that has not
+        started is deleted. Three calls (hash_set, hash_get_all, hash_delete), each counted in
+        cache_ops_total and logged on failure; after one that cannot connect the rest are skipped.
+        Best-effort: never raises, and the caller runs it after Kafka and the database.
+        """
+        if self.cache is None:
+            return
+        now = datetime.now(timezone.utc)
+        fetched_at = now.isoformat()
+        records: Dict[str, dict] = {}
+        for ev in events:
+            try:
+                flat = self._flatten_event(ev)
+                for col in ("venue_lat", "venue_lon"):
+                    flat[col] = float(flat[col]) if flat.get(col) not in (None, "") else None
+                flat["fetched_at"] = fetched_at
+                records[flat["id"]] = flat
+            except (KeyError, TypeError, ValueError):
+                continue               # no id, or a coordinate that is not a number
+        if not records:
+            return
+
+        disconnected = False
+
+        def call(op: str, fn):
+            """(True, result) or (False, None). A connection failure skips the rest of the cycle."""
+            nonlocal disconnected
+            if disconnected:
+                self._cache_ops_total.labels(op=op, outcome="skipped").inc()
+                return False, None
+            try:
+                result = fn()
+            except Exception as exc:
+                if isinstance(exc, (LvCacheConnectionError, OSError)):
+                    disconnected = True
+                self._cache_ops_total.labels(op=op, outcome="failed").inc()
+                self._log.warning("cache_op_failed", extra={
+                    "op": op, "error_class": type(exc).__name__, "error": str(exc)})
+                return False, None
+            self._cache_ops_total.labels(op=op, outcome="ok").inc()
+            return True, result
+
+        ok, _ = call("hash_set", lambda: self.cache.hash_set(
+            EVENT_CACHE_KEY, records, ttl_s=EVENT_CACHE_TTL_S))
+        if not ok:
+            return
+        ok, stored = call("hash_get_all", lambda: self.cache.hash_get_all(EVENT_CACHE_KEY))
+        if not ok:
+            return
+        keep_after = now - timedelta(hours=CACHE_KEEP_PAST_H)
+        cut_short = fetched >= MAX_EVENTS_PER_POLL
+        stale = []
+        for event_id, record in (stored or {}).items():
+            if event_id in records:
+                continue
+            start = None
+            if isinstance(record, dict) and record.get("start_datetime_utc"):
+                try:
+                    start = datetime.fromisoformat(str(record["start_datetime_utc"]).replace("Z", "+00:00"))
+                except ValueError:
+                    start = None
+            if start is None or start.tzinfo is None:
+                stale.append(event_id)                        # no usable start: nothing places it
+            elif start <= now:
+                if start < keep_after:
+                    stale.append(event_id)                    # started too long ago
+            elif not cut_short:
+                stale.append(event_id)                        # not started and no longer listed
+        deleted = 0
+        if stale:
+            ok, count = call("hash_delete", lambda: self.cache.hash_delete(EVENT_CACHE_KEY, *stale))
+            deleted = count if ok and isinstance(count, int) else 0
+        self._log.info("event_cache_written", extra={
+            "key": EVENT_CACHE_KEY, "written": len(records), "deleted": deleted,
+            "kept_in_cache": len(set(stored or {}) | set(records)) - deleted})
+
     # ---- DB insert ----
     def insert_events(self, events: List[dict]):
         """Write one snapshot row per distinct, valid event; never raises on bad data.
@@ -864,10 +982,10 @@ class TicketmasterEventsProducer:
 
 # --- Orchestration function ---
 def update_ticketmaster_events(base_url, poll_interval_minutes, kafka, db, tel,
-                               query_params: dict | None = None):
+                               query_params: dict | None = None, cache=None):
     log = tel.get_logger("update_ticketmaster_events")
     tm = TicketmasterEventsProducer(base_url, poll_interval_minutes, kafka=kafka, db=db,
-                                    tel=tel, query_params=query_params)
+                                    tel=tel, query_params=query_params, cache=cache)
     log.info("producer_created")
     while not _shutdown:
         # 1) pull. Retries, counters and logs for upstream failures live inside
@@ -882,7 +1000,8 @@ def update_ticketmaster_events(base_url, poll_interval_minutes, kafka, db, tel,
             tm.wait()
             continue
 
-        # Junk (add-on listings, repeat listings of one show) never goes to Kafka or the DB.
+        # Junk (add-on listings, repeat listings of one show) never goes to Kafka, the DB or the cache.
+        fetched = len(events)
         events = tm._drop_junk(events)
 
         # Debug-only peek at the first event. Fenced off so that a malformed event
@@ -906,6 +1025,13 @@ def update_ticketmaster_events(base_url, poll_interval_minutes, kafka, db, tel,
             tm.insert_events(events)
         except Exception as exc:
             log.error("db_batch_failed", extra={
+                "error_class": type(exc).__name__, "traceback": _redacted_traceback()})
+
+        # 4) the cache: last, so a slow or dead cache can never hold back Kafka or the database
+        try:
+            tm.write_event_cache(events, fetched)
+        except Exception as exc:
+            log.error("cache_batch_failed", extra={
                 "error_class": type(exc).__name__, "traceback": _redacted_traceback()})
 
         tm.wait()
@@ -1007,6 +1133,22 @@ def main() -> None:
             "env_var": "KAFKA_TOPIC_BASENAME", "replaced_by": "KAFKA_TOPIC",
             "topic_in_use": KAFKA_TOPIC})
 
+    # The event cache: optional and best-effort, so nothing here can stop the service. A blank
+    # CACHE_HOST turns it off; a CACHE_HOST without a usable CACHE_PORT is logged and also leaves it off.
+    cache_host = os.environ.get("CACHE_HOST", "").strip()
+    cache = None
+    if not cache_host:
+        log.info("cache_off", extra={"reason": "CACHE_HOST is blank", "key": EVENT_CACHE_KEY})
+    else:
+        try:
+            credentials = CacheEnvCredentials()
+            credentials.resolve()          # a missing or non-numeric CACHE_PORT: say so once, here
+            cache = CacheConnector(credentials, persistent=False)   # builds without a network call
+        except Exception as exc:
+            log.error("cache_build_failed", extra={
+                "reason": "the cache connector could not be built; running without the cache",
+                "error_class": type(exc).__name__, "error": str(exc)})
+
     with (
         KafkaProducer(KafkaEnvCredentials()) as kafka,
         TicketmasterDb(DbEnvCredentials(), persistent=True) as db,
@@ -1022,6 +1164,7 @@ def main() -> None:
                     db,
                     tel,
                     DEFAULT_QUERY_PARAMS,
+                    cache,
                 ),
                 name="ticketmaster_events",
                 log=log,
@@ -1038,6 +1181,12 @@ def main() -> None:
         while not _shutdown and worker.is_alive():
             time.sleep(0.5)
         worker.join(timeout=30)
+
+    if cache is not None:
+        try:
+            cache.close()
+        except Exception as exc:
+            log.warning("cache_close_failed", extra={"error_class": type(exc).__name__, "error": str(exc)})
 
     log.info("shutdown")
     if _worker_failed:

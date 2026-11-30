@@ -24,6 +24,7 @@ steps:
       - git clone https://$GITHUB_TOKEN@github.com/Lab-Work/lv_telemetry_connector ./lv_telemetry_connector
       - git clone https://$GITHUB_TOKEN@github.com/Lab-Work/lv_kafka_connector ./lv_kafka_connector
       - git clone https://$GITHUB_TOKEN@github.com/Lab-Work/lv_db_connector ./lv_db_connector
+      - git clone https://$GITHUB_TOKEN@github.com/Lab-Work/lv_cache_connector ./lv_cache_connector
   - name: build-image
     # Pinned: plugins/docker:latest ships Docker 20.10 built against iptables-legacy,
     # whose nat table does not exist on Talos nodes, so its embedded dockerd never starts.

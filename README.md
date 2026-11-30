@@ -29,6 +29,8 @@ credentials. The variables:
 | `TM_PAGE_SIZE`, `TM_COUNTRY_CODE`, `TM_WINDOW_DAYS` | Discovery paging and window |
 | `TM_START_ISO`, `TM_END_ISO` | Absolute bounds; pin the window and win over `TM_WINDOW_DAYS` |
 | `TM_EXTRA_PARAMS` | Extra query params, e.g. `classificationName=music,city=Nashville` |
+| `CACHE_HOST`, `CACHE_PORT` | Valkey cache for the latest listing of every event; blank `CACHE_HOST` = off (logged once as `cache_off`). In the cluster `lv-cache`, port `6379`. Also read by the connector when set: `CACHE_USERNAME`, `CACHE_PASSWORD`, `CACHE_DB`, `CACHE_TLS` |
+| `CACHE_KEEP_PAST_H` | Hours an event that has started stays in the cache, default `24` |
 | `TELEMETRY_LOG_LEVEL` | `DEBUG` for debug logging (default `INFO`) |
 
 Renamed in the 1.0 migration: `SQL_HOSTNAME`/`SQL_PORT`/`SQL_USERNAME`/
@@ -148,6 +150,24 @@ start time and listings without coordinates are not filtered here; the API does 
 return them. `lv_db_api/events.py` keeps its own copies of these rules for rows already
 in the table.
 
+**Cache.** With `CACHE_HOST` set, every poll also writes the latest listing of every event
+(after the junk filter) to the Valkey hash **`events:snapshot:@ticketmaster:event`**: field =
+Ticketmaster event id, value = the flattened listing (the columns of
+`geo_feeds.ticketmaster_events`, dates as the API gave them, coordinates as numbers) plus
+`fetched_at`. It is read through `lv_cache_api`:
+`GET /v1/events/snapshot/event?provider=ticketmaster` (or one id). Roles: the cache holds the
+current picture (upcoming 28 days plus the last `CACHE_KEEP_PAST_H` hours), the database holds the
+full history, and Kafka still carries every poll for now. After the write the hash is pruned: an event
+that is not in this poll is deleted if it has not started (Ticketmaster dropped it) or started
+more than `CACHE_KEEP_PAST_H` hours ago, and kept if it started within that window (Ticketmaster
+only lists events from now on, so that is how a running or just-ended event stays readable). A poll
+that returned the 1000-event paging limit deletes nothing that has not started. The whole key
+expires six hours after the last write, so a dead feed does not leave listings nobody refreshes.
+The cache is best-effort and runs last in the poll, after Kafka and the database: a failed or
+unreachable cache is counted (`cache_ops_total`), logged (`cache_op_failed`) and skipped, and one
+connection failure skips the poll's remaining calls. Deploy `lv_cache_api` with the `events`
+domain first, or the data is written but not served.
+
 **Upstream failures.** A request that hits a 429, a 5xx, a timeout or a
 connection error is retried, up to 3 attempts per page, sleeping about 2 s then
 4 s (exponential, with jitter). Other 4xx answers (a bad key, a bad query) and
@@ -220,6 +240,7 @@ All names carry the `ticketmaster2kafka_` prefix. What to alert on is in bold.
 | `fetch_errors_total{reason}` | **Failed upstream attempts**; reason is `timeout`, `connection`, `http_429`, `http_4xx`, `http_5xx` or `invalid_response` |
 | `last_fetch_success_timestamp_seconds` | **Unix time of the last fully fetched poll** (alert on `time() - this`) |
 | `events_filtered_total{reason}` | Fetched events dropped as junk before Kafka and the database: `addon` (dinner reservation, parking or VIP-upgrade listing) or `duplicate` (the same show listed twice: same venue, start and first ten letters of the title) |
+| `cache_ops_total{op,outcome}` | Valkey calls of the event cache: `op` is `hash_set`, `hash_get_all` or `hash_delete`; `outcome` is `ok`, `failed` or `skipped` (an earlier call of the poll could not connect) |
 | `events_emitted_total` | Events enqueued to Kafka |
 | `events_delivered_total` | Messages the broker acknowledged |
 | `kafka_delivery_errors_total{reason}` | **Messages Kafka refused or never acknowledged**; reason is the librdkafka error name (`UNKNOWN_TOPIC_OR_PART`, `TOPIC_AUTHORIZATION_FAILED`, `_MSG_TIMED_OUT`, ...), `enqueue_error` (never left this process) or `poll_error` / `flush_error` (the producer is in a fatal state) |
@@ -259,6 +280,12 @@ step with the code):
 | `fetch_window` | INFO | `start`, `end`, `fixed`: the query window of this poll |
 | `fetch_complete` | INFO | `events`, `pages`, plus the window: every page was fetched |
 | `junk_filtered` | INFO | `fetched`, `kept`, `dropped`: add-on and duplicate listings removed from this poll |
+| `cache_off` | INFO | `reason`, `key`: `CACHE_HOST` is blank, so there is no cache |
+| `cache_build_failed` | ERROR | `reason`, `error_class`, `error`: `CACHE_HOST` is set but the connector could not be built (for example a missing `CACHE_PORT`); the service runs without the cache |
+| `event_cache_written` | INFO | `key`, `written`, `deleted`, `kept_in_cache`: the cache after this poll |
+| `cache_op_failed` | WARNING | `op`, `error_class`, `error`: one cache call failed (counted in `cache_ops_total`); after a connection failure the poll's remaining calls are skipped |
+| `cache_batch_failed` | ERROR | `error_class`, `traceback`: the cache step raised (a bug: it is meant never to) |
+| `cache_close_failed` | WARNING | `error_class`, `error`: the cache connection did not close cleanly at shutdown |
 | `fetch_returned_no_events` | WARNING | The window: a successful poll that returned nothing |
 | `upstream_fetch_failed` | ERROR | `upstream`, `path`, `status_code`, `error_class`, `reason`, `attempt`, `max_attempts`, `page`, `retry_in_s`: one failed request attempt (never the URL's query string) |
 | `fetch_cycle_abandoned` | WARNING | `reason`, `page`, `events_so_far`: the poll is given up, nothing is written |
